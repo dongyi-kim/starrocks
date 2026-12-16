@@ -14,7 +14,6 @@
 
 package com.starrocks.transaction;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.primitives.Ints;
 import com.starrocks.catalog.Database;
@@ -29,6 +28,7 @@ import com.starrocks.common.NoAliveBackendException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.TimeoutException;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.lake.LakeTableHelper;
 import com.starrocks.load.EtlJobType;
@@ -47,6 +47,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.DmlType;
 import com.starrocks.qe.QeProcessorImpl;
+import com.starrocks.qe.QueryWarning;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.rpc.RpcException;
@@ -82,6 +83,7 @@ import static com.starrocks.common.ErrorCode.ERR_TXN_NOT_EXIST;
 
 public class TransactionStmtExecutor {
     private static final Logger LOG = LogManager.getLogger(TransactionStmtExecutor.class);
+    private static final String USER_ROLLBACK_REASON = "rollback transaction by user";
 
     public static void beginStmt(ConnectContext context, BeginStmt stmt) {
         beginStmt(context, stmt, TransactionState.LoadJobSourceType.INSERT_STREAMING);
@@ -130,14 +132,12 @@ public class TransactionStmtExecutor {
         // Label priority: 1. stmt.getLabel() 2. labelOverride 3. executionId
         String stmtLabel = stmt.getLabel();
         String label;
+        // A user-specified label must be unique in the cluster, align with INSERT statement behavior. The check
+        // is deferred to the registration below so that checking and publishing happen atomically.
+        boolean checkLabelConflict = false;
         if (stmtLabel != null && !stmtLabel.isEmpty()) {
             FeNameFormat.checkLabel(stmtLabel);
-            // Check if label is already used in any database, align with INSERT statement behavior
-            try {
-                globalTransactionMgr.checkLabelUsedInAnyDatabase(stmtLabel);
-            } catch (LabelAlreadyUsedException e) {
-                throw new SemanticException(e.getMessage());
-            }
+            checkLabelConflict = true;
             label = stmtLabel;
         } else if (labelOverride != null && !labelOverride.isEmpty()) {
             label = labelOverride;
@@ -160,7 +160,15 @@ public class TransactionStmtExecutor {
 
         ExplicitTxnState explicitTxnState = new ExplicitTxnState();
         explicitTxnState.setTransactionState(transactionState);
-        globalTransactionMgr.addTransactionState(transactionId, explicitTxnState);
+        if (checkLabelConflict) {
+            try {
+                globalTransactionMgr.addTransactionStateWithLabelCheck(transactionId, explicitTxnState);
+            } catch (LabelAlreadyUsedException e) {
+                throw new SemanticException(e.getMessage());
+            }
+        } else {
+            globalTransactionMgr.addTransactionState(transactionId, explicitTxnState);
+        }
 
         context.setTxnId(transactionId);
         context.getState().setOk(0, 0,
@@ -177,20 +185,9 @@ public class TransactionStmtExecutor {
                 context, execPlan.getFragments(), execPlan.getScanNodes(), execPlan.getDescTbl().toThrift(), execPlan);
 
         GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
-        ExplicitTxnState explicitTxnState = globalTransactionMgr.getExplicitTxnState(context.getTxnId());
-        TransactionState transactionState = explicitTxnState.getTransactionState();
-
         try {
-            if (transactionState.getDbId() == 0) {
-                transactionState.setDbId(database.getId());
-                DatabaseTransactionMgr databaseTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                        .getDatabaseTransactionMgr(database.getId());
-                databaseTransactionMgr.upsertTransactionState(transactionState);
-            }
-
-            if (database.getId() != transactionState.getDbId()) {
-                throw ErrorReportException.report(ErrorCode.ERR_TXN_FORBID_CROSS_DB);
-            }
+            TransactionState transactionState = globalTransactionMgr.registerExplicitTransactionState(
+                    context.getTxnId(), database.getId());
 
             Map<TableName, Table> m = AnalyzerUtils.collectAllTable(dmlStmt);
             for (Table table : m.values()) {
@@ -202,9 +199,8 @@ public class TransactionStmtExecutor {
                 }
             }
 
-            if (!transactionState.getTableIdList().contains(targetTable.getId())) {
-                transactionState.addTableIdList(targetTable.getId());
-            }
+            ExplicitTxnState explicitTxnState = globalTransactionMgr.activateExplicitTransactionTable(
+                    context.getTxnId(), database.getId(), targetTable.getId());
             // record modified table id in explicit txn state for later SELECT validation
             explicitTxnState.addModifiedTableId(targetTable.getId());
 
@@ -221,6 +217,15 @@ public class TransactionStmtExecutor {
                     load(database, targetTable, execPlan, dmlStmt, originStmt, context, coordinator);
             explicitTxnState.addTransactionItem(item);
 
+            if (item.getFilteredRows() > 0) {
+                // Mirror the autocommit path (StmtExecutor.handleDMLStmt): the OK packet below
+                // reports the filtered-row count, so record the matching session warning for
+                // SHOW WARNINGS. COMMIT and other no-table statements preserve the diagnostics
+                // area (see StmtExecutor.execute), so the warning stays readable both inside the
+                // transaction and right after COMMIT, until the next data statement.
+                context.addWarning(QueryWarning.filteredRowsWarning(item.getFilteredRows(),
+                        coordinator.getTrackingUrl()));
+            }
             context.getState().setOk(item.getLoadedRows(), Ints.saturatedCast(item.getFilteredRows()),
                     buildMessage(transactionState.getLabel(), TransactionStatus.PREPARE,
                             transactionState.getTransactionId(), database.getId()));
@@ -232,17 +237,10 @@ public class TransactionStmtExecutor {
     public static void loadData(long dbId, long tableId, ExplicitTxnState.ExplicitTxnStateItem item,
             ConnectContext context) throws StarRocksException {
         GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
-        ExplicitTxnState explicitTxnState = globalTransactionMgr.getExplicitTxnState(context.getTxnId());
-        TransactionState transactionState = explicitTxnState.getTransactionState();
-
-        if (transactionState.getDbId() == 0) {
-            transactionState.setDbId(dbId);
-            DatabaseTransactionMgr databaseTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                    .getDatabaseTransactionMgr(dbId);
-            databaseTransactionMgr.upsertTransactionState(transactionState);
-        }
-
-        transactionState.addTableIdList(tableId);
+        TransactionState transactionState = globalTransactionMgr.registerExplicitTransactionState(
+                context.getTxnId(), dbId);
+        ExplicitTxnState explicitTxnState = globalTransactionMgr.activateExplicitTransactionTable(
+                context.getTxnId(), dbId, tableId);
 
         // record modified table id in explicit txn state for later SELECT validation
         explicitTxnState.addModifiedTableId(tableId);
@@ -255,16 +253,31 @@ public class TransactionStmtExecutor {
         LOG.info("load database {} table {} item {} txn {}", dbId, tableId, item, context.getTxnId());
     }
 
+    /**
+     * Register the explicit transaction with the database transaction manager and add {@code tableId} to it.
+     * This is the registration the INSERT path above performs before it executes, and a load must perform it
+     * before its coordinator starts as well: while the data is being written, the BE looks the transaction up
+     * through DatabaseTransactionMgr (createPartition for automatic partitioning, updateImmutablePartition for
+     * automatic bucketing), and an abort of the load has to find it there too. A transaction that only lives in
+     * the explicit transaction map until commit fails those lookups with "txn %d not exist". The registration is
+     * idempotent, so the commit-time {@link #loadData(long, long, ExplicitTxnState.ExplicitTxnStateItem,
+     * ConnectContext)} may repeat it.
+     */
+    public static TransactionState activateTable(long dbId, long tableId, ConnectContext context)
+            throws StarRocksException {
+        GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        TransactionState transactionState = globalTransactionMgr.registerExplicitTransactionState(
+                context.getTxnId(), dbId);
+        globalTransactionMgr.activateExplicitTransactionTable(context.getTxnId(), dbId, tableId);
+        return transactionState;
+    }
+
     public static void commitStmt(ConnectContext context, CommitStmt stmt) {
         GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
         ExplicitTxnState explicitTxnState = globalTransactionMgr.getExplicitTxnState(context.getTxnId());
         if (explicitTxnState == null) {
             if (context.getTxnId() != 0) {
-                // Transaction state was lost (e.g., FE leader switch). Report error instead of silent success.
-                LOG.warn("explicit transaction state not found for txn {}, possibly lost due to FE leader switch",
-                        context.getTxnId());
-                context.setTxnId(0);
-                context.getState().setError("Transaction state not found, possibly lost due to FE leader switch");
+                reportExplicitTxnStateNotFound(context);
                 return;
             }
             // commit statement not after begin, do nothing
@@ -273,8 +286,22 @@ public class TransactionStmtExecutor {
 
         if (explicitTxnState.getTransactionStateItems().isEmpty()) {
             TransactionState transactionState = explicitTxnState.getTransactionState();
-            globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
-            context.setTxnId(0);
+            // The INSERT path registers the transaction with DatabaseTransactionMgr before it
+            // executes, so a transaction whose statements all failed is registered without any
+            // item. Abort it there; otherwise it stays PREPARE until the transaction timeout,
+            // holding a running-transaction slot, its label and its tables against schema changes.
+            String abortError = null;
+            try {
+                abortError = abortRegisteredTransaction(transactionState,
+                        "no data loaded in the explicit transaction before commit");
+            } finally {
+                globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
+                context.setTxnId(0);
+            }
+            if (abortError != null) {
+                context.getState().setError(abortError);
+                return;
+            }
             context.getState().setOk(0, 0, buildMessage(transactionState.getLabel(),
                     TransactionStatus.VISIBLE, transactionState.getTransactionId(), -1));
             return;
@@ -331,17 +358,9 @@ public class TransactionStmtExecutor {
                 txnStatus = TransactionStatus.COMMITTED;
             }
 
-            List<ExplicitTxnState.ExplicitTxnStateItem> explicitTxnStateItems
-                    = explicitTxnState.getTransactionStateItems();
-            List<Long> callbackIds = transactionState.getCallbackId();
-
-            for (int i = 0; i < explicitTxnStateItems.size(); i++) {
-                ExplicitTxnState.ExplicitTxnStateItem item = explicitTxnStateItems.get(i);
-
+            for (ExplicitTxnState.ExplicitTxnStateItem item : explicitTxnState.getTransactionStateItems()) {
                 DmlStmt dmlStmt = item.getDmlStmt();
                 if (dmlStmt instanceof InsertStmt) {
-                    Preconditions.checkArgument(explicitTxnStateItems.size() == callbackIds.size());
-
                     TableRef tableRef = dmlStmt.getTableRef();
                     Table targetTable = GlobalStateMgr.getCurrentState().getLocalMetastore()
                             .getTable(database.getFullName(), tableRef.getTableName());
@@ -353,9 +372,11 @@ public class TransactionStmtExecutor {
 
                     GlobalStateMgr.getCurrentState().getOperationListenerBus()
                             .onDMLStmtJobTransactionFinish(transactionState, database, targetTable, DmlType.fromStmt(dmlStmt));
+                }
 
+                if (item.getInsertLoadJobId() != -1) {
                     context.getGlobalStateMgr().getLoadMgr().recordFinishedOrCancelledLoadJob(
-                            callbackIds.get(i),
+                            item.getInsertLoadJobId(),
                             EtlJobType.INSERT,
                             "",
                             "");
@@ -380,11 +401,7 @@ public class TransactionStmtExecutor {
         ExplicitTxnState explicitTxnState = globalTransactionMgr.getExplicitTxnState(context.getTxnId());
         if (explicitTxnState == null) {
             if (context.getTxnId() != 0) {
-                // Transaction state was lost (e.g., FE leader switch). Report error instead of silent success.
-                LOG.warn("explicit transaction state not found for txn {}, possibly lost due to FE leader switch",
-                        context.getTxnId());
-                context.setTxnId(0);
-                context.getState().setError("Transaction state not found, possibly lost due to FE leader switch");
+                reportExplicitTxnStateNotFound(context);
                 return;
             }
             // rollback statement not after begin, do nothing
@@ -393,8 +410,24 @@ public class TransactionStmtExecutor {
 
         if (explicitTxnState.getTransactionStateItems().isEmpty()) {
             TransactionState transactionState = explicitTxnState.getTransactionState();
-            globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
-            context.setTxnId(0);
+            // A load registers the transaction with DatabaseTransactionMgr before it runs (see
+            // activateTable), so the transaction may be registered although no load produced an
+            // item (every load failed or was cancelled). Abort it there as well; otherwise it stays
+            // PREPARE until the transaction timeout and keeps its tables against schema changes.
+            String abortError = null;
+            try {
+                abortError = abortRegisteredTransaction(transactionState, USER_ROLLBACK_REASON);
+            } finally {
+                // Same contract as the branch below: the explicit state is gone whatever the abort
+                // did, a failure is reported to the user, and the transaction timeout checker bounds
+                // the remainder.
+                globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
+                context.setTxnId(0);
+            }
+            if (abortError != null) {
+                context.getState().setError(abortError);
+                return;
+            }
             context.getState().setOk(0, 0, buildMessage(transactionState.getLabel(),
                     TransactionStatus.ABORTED, transactionState.getTransactionId(), -1));
             return;
@@ -416,26 +449,24 @@ public class TransactionStmtExecutor {
 
             List<ExplicitTxnState.ExplicitTxnStateItem> explicitTxnStateItems
                     = explicitTxnState.getTransactionStateItems();
-            List<Long> callbackIds = transactionState.getCallbackId();
-
-            for (int i = 0; i < explicitTxnStateItems.size(); i++) {
-                ExplicitTxnState.ExplicitTxnStateItem item = explicitTxnStateItems.get(i);
-                DmlStmt dmlStmt = item.getDmlStmt();
+            for (ExplicitTxnState.ExplicitTxnStateItem item : explicitTxnStateItems) {
                 commitInfos.addAll(item.getTabletCommitInfos());
                 failInfos.addAll(item.getTabletFailInfos());
-                if (dmlStmt instanceof InsertStmt) {
-                    Preconditions.checkArgument(explicitTxnStateItems.size() == callbackIds.size());
-                    loadMgr.recordFinishedOrCancelledLoadJob(callbackIds.get(i), EtlJobType.INSERT, "", "");
-                }
             }
 
             transactionMgr.abortTransaction(
                     databaseId,
                     transactionId,
-                    "rollback transaction by user",
+                    USER_ROLLBACK_REASON,
                     commitInfos,
                     failInfos,
                     null);
+
+            for (ExplicitTxnState.ExplicitTxnStateItem item : explicitTxnStateItems) {
+                if (item.getInsertLoadJobId() != -1) {
+                    recordRolledBackLoadJob(loadMgr, item.getInsertLoadJobId());
+                }
+            }
 
             context.getState().setOk(0, 0,
                     buildMessage(transactionState.getLabel(), TransactionStatus.ABORTED, transactionId, -1));
@@ -449,6 +480,64 @@ public class TransactionStmtExecutor {
             globalTransactionMgr.clearExplicitTxnState(context.getTxnId());
             context.setTxnId(0);
         }
+    }
+
+    /**
+     * Record the final state of a load job of the transaction that this ROLLBACK has aborted. While the ROLLBACK runs,
+     * the transaction timeout checker may drop the explicit state of a transaction past its timeout, and the residual
+     * cleanup then ends the jobs of the aborted transaction (LoadMgr.endResidualInsertJobs), possibly at the same time.
+     * Such a job ended with the abort of this ROLLBACK, and may even have been removed since, so it is not ended again
+     * and the ROLLBACK still succeeds.
+     */
+    private static void recordRolledBackLoadJob(LoadMgr loadMgr, long jobId) {
+        if (!loadMgr.tryRecordFinishedOrCancelledInsertJob(jobId, USER_ROLLBACK_REASON, "")) {
+            LOG.info("load job {} already ended before rollback recorded it", jobId);
+        }
+    }
+
+    /**
+     * Report a COMMIT or ROLLBACK whose explicit transaction state is gone as an error instead of a silent success.
+     * The transaction timeout checker aborts a transaction that timed out and drops its explicit state, so while the
+     * transaction manager still has the aborted transaction, the error names its abort reason. A transaction that no
+     * statement registered with a database, or whose state was lost on an FE leader switch, is not found there.
+     */
+    private static void reportExplicitTxnStateNotFound(ConnectContext context) {
+        long txnId = context.getTxnId();
+        String error = "Transaction state not found, possibly timed out or lost due to FE leader switch";
+        for (DatabaseTransactionMgr dbTxnMgr :
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getAllDatabaseTransactionMgrs().values()) {
+            TransactionState txnState = dbTxnMgr.getTransactionState(txnId);
+            if (txnState != null && txnState.getTransactionStatus() == TransactionStatus.ABORTED) {
+                error = "Transaction " + txnId + " has been aborted: " + txnState.getReason();
+                break;
+            }
+        }
+        LOG.warn("explicit transaction state not found for txn {}: {}", txnId, error);
+        context.setTxnId(0);
+        context.getState().setError(error);
+    }
+
+    /**
+     * Abort the transaction in the database transaction manager it was registered with, if any. A transaction
+     * that already reached a final state (aborted by a failed load or by the timeout checker) is left alone.
+     *
+     * @return null when the transaction is aborted, was never registered or is already final; otherwise the
+     *         error message of the failed abort
+     */
+    private static String abortRegisteredTransaction(TransactionState transactionState, String reason) {
+        if (transactionState.getDbId() == 0 || !transactionState.isRunning()) {
+            return null;
+        }
+        try {
+            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(
+                    transactionState.getDbId(), transactionState.getTransactionId(), reason);
+        } catch (TransactionNotFoundException e) {
+            LOG.debug("txn {} already reached a final state before rollback", transactionState.getTransactionId());
+        } catch (StarRocksException e) {
+            LOG.warn("errors when abort txn {} without items", transactionState.getTransactionId(), e);
+            return e.getMessage();
+        }
+        return null;
     }
 
     public static String buildMessage(String label, TransactionStatus txnStatus, long transactionId, long databaseId) {
@@ -484,6 +573,7 @@ public class TransactionStmtExecutor {
             ConnectContext context,
             Coordinator coord) throws StarRocksException, InterruptedException, RpcException {
         long jobId = -1;
+        InsertLoadJob loadJob = null;
         try {
             GlobalTransactionMgr transactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
 
@@ -513,7 +603,7 @@ public class TransactionStmtExecutor {
 
             InsertLoadTxnCallback insertLoadTxnCallback =
                     InsertLoadTxnCallbackFactory.of(context, database.getId(), targetTable);
-            InsertLoadJob loadJob = context.getGlobalStateMgr().getLoadMgr().registerInsertLoadJob(
+            loadJob = context.getGlobalStateMgr().getLoadMgr().registerInsertLoadJob(
                     label,
                     database.getFullName(),
                     targetTable.getId(),
@@ -553,8 +643,8 @@ public class TransactionStmtExecutor {
                     if (Config.log_plan_cancelled_by_crash_be && context.getQueryDetail() == null) {
                         LOG.warn("Query cancelled by crash of backends [QueryId={}] [SQL={}] [Plan={}]",
                                 DebugUtil.printId(context.getExecutionId()),
-                                originStmt == null ? "" : originStmt.originStmt,
-                                execPlan.getExplainString(TExplainLevel.COSTS));
+                                LogUtil.desensitizeSql(originStmt == null ? "" : originStmt.originStmt, dmlStmt),
+                                execPlan.getExplainStringForLog(TExplainLevel.COSTS));
                     }
 
                     coord.cancel(ErrorCode.ERR_QUERY_CANCELLED_BY_CRASH.formatErrorMsg());
@@ -613,6 +703,7 @@ public class TransactionStmtExecutor {
             item.addFilteredRows(filteredRows);
             item.addLoadedBytes(loadedBytes);
             item.setLoadId(context.getExecutionId());
+            item.setInsertLoadJobId(jobId);
             return item;
         } catch (StarRocksException | RpcException | InterruptedException e) {
             if (jobId != -1) {
@@ -626,6 +717,14 @@ public class TransactionStmtExecutor {
             throw e;
         } finally {
             QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
+            if (loadJob != null) {
+                // Only now, once the statement has returned, is the job left to the COMMIT or ROLLBACK of the
+                // transaction, or to the residual cleanup (LoadMgr.endResidualInsertJobs). Until then the cleanup
+                // leaves it alone, so a statement that fails records its own error and tracking URL above. Marking it
+                // here rather than on success also covers a statement that ends with an unexpected exception, which
+                // records nothing.
+                loadJob.markOfExplicitTransaction();
+            }
         }
     }
 

@@ -24,6 +24,13 @@ import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.SlotId;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.planner.TupleId;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.thrift.THdfsFileFormat;
+import com.starrocks.thrift.THdfsScanRange;
+import com.starrocks.thrift.TIcebergDeleteFile;
+import com.starrocks.thrift.TIcebergFileContent;
+import com.starrocks.thrift.TScanRangeLocations;
+import com.starrocks.type.PrimitiveType;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
@@ -31,6 +38,7 @@ import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.encryption.PlaintextEncryptionManager;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ContentFileUtil;
 import org.junit.jupiter.api.Assertions;
@@ -51,8 +59,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * Tests for handling unsupported Iceberg V3 features:
- * 1. Deletion Vectors (fail-fast)
+ * Tests for handling Iceberg V3 features:
+ * 1. Deletion Vectors (read support; opt-out via enable_iceberg_v3_deletion_vector)
  * 2. Extended Types (graceful degradation to UNKNOWN_TYPE)
  * 3. Multi-argument transforms (fail-fast)
  * 4. Table encryption (fail-fast)
@@ -92,26 +100,28 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
                 "Puffin position delete with referencedDataFile should be detected as DV");
     }
 
-    @Test
-    public void testDeletionVectorFailsFastInScanRanges() {
-        // Mock a DV delete file
+    private FileScanTask mockDataFileTaskWithDV() {
         DeleteFile dvDeleteFile = mock(DeleteFile.class);
         when(dvDeleteFile.content()).thenReturn(FileContent.POSITION_DELETES);
         when(dvDeleteFile.format()).thenReturn(FileFormat.PUFFIN);
         when(dvDeleteFile.referencedDataFile()).thenReturn("/path/to/data-a.parquet");
         when(dvDeleteFile.path()).thenReturn("/path/to/dv-file.puffin");
         when(dvDeleteFile.fileSizeInBytes()).thenReturn(100L);
+        when(dvDeleteFile.contentOffset()).thenReturn(4L);
+        when(dvDeleteFile.contentSizeInBytes()).thenReturn(40L);
         when(dvDeleteFile.specId()).thenReturn(0);
         when(dvDeleteFile.partition()).thenReturn(FILE_A.partition());
         when(dvDeleteFile.pos()).thenReturn(null);
 
-        // Mock a FileScanTask that includes the DV delete file
         FileScanTask taskWithDV = mock(FileScanTask.class);
         when(taskWithDV.file()).thenReturn(FILE_A);
         when(taskWithDV.deletes()).thenReturn(Lists.newArrayList(dvDeleteFile));
         when(taskWithDV.spec()).thenReturn(SPEC_A);
         when(taskWithDV.partition()).thenReturn(FILE_A.partition());
+        return taskWithDV;
+    }
 
+    private IcebergConnectorScanRangeSource newScanRangeSource() {
         List<Column> columns = new ArrayList<>();
         columns.add(new Column("id", INT));
         columns.add(new Column("data", VARCHAR));
@@ -123,7 +133,7 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
                 .setCatalogTableName("test_table")
                 .build();
 
-        IcebergConnectorScanRangeSource scanRangeSource = new IcebergConnectorScanRangeSource(
+        return new IcebergConnectorScanRangeSource(
                 icebergTable,
                 RemoteFileInfoDefaultSource.EMPTY,
                 IcebergMORParams.EMPTY,
@@ -132,16 +142,90 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
                 PartitionIdGenerator.of(),
                 false,
                 false);
+    }
 
-        // toScanRanges wraps exceptions: "build scan range failed" with cause containing DV message
-        StarRocksConnectorException ex = Assertions.assertThrows(
-                StarRocksConnectorException.class,
-                () -> scanRangeSource.toScanRanges(taskWithDV));
-        // The DV error is wrapped by toScanRanges, check either the message or the cause
-        boolean hasDvMessage = ex.getMessage().contains("Deletion Vectors are not supported") ||
-                (ex.getCause() != null && ex.getCause().getMessage().contains("Deletion Vectors are not supported"));
-        Assertions.assertTrue(hasDvMessage,
-                "Expected DV error message, got: " + ex.getMessage());
+    @Test
+    public void testDeletionVectorProducesPuffinScanRange() {
+        FileScanTask taskWithDV = mockDataFileTaskWithDV();
+        IcebergConnectorScanRangeSource scanRangeSource = newScanRangeSource();
+
+        List<TScanRangeLocations> ranges = scanRangeSource.toScanRanges(taskWithDV);
+        Assertions.assertEquals(1, ranges.size());
+
+        THdfsScanRange scanRange = ranges.get(0).getScan_range().getHdfs_scan_range();
+        Assertions.assertTrue(scanRange.isSetDelete_files(), "expected a deletion-vector delete file");
+        Assertions.assertEquals(1, scanRange.getDelete_files().size());
+
+        TIcebergDeleteFile df = scanRange.getDelete_files().get(0);
+        Assertions.assertEquals(THdfsFileFormat.PUFFIN, df.getFile_format());
+        Assertions.assertEquals(TIcebergFileContent.POSITION_DELETES, df.getFile_content());
+        Assertions.assertEquals("/path/to/dv-file.puffin", df.getFull_path());
+        Assertions.assertEquals(4L, df.getContent_offset());
+        Assertions.assertEquals(40L, df.getContent_size_in_bytes());
+    }
+
+    @Test
+    public void testDeletionVectorWithDeltaBinPathProducesPuffinScanRange() {
+        FileScanTask task = mockDataFileTaskWithDV();
+        DeleteFile deleteFile = task.deletes().get(0);
+        String path = "gs://bucket/table/deletion_vector_00000000-0000-0000-0000-000000000001.bin";
+        when(deleteFile.path()).thenReturn(path);
+        when(deleteFile.contentOffset()).thenReturn(101L);
+        when(deleteFile.contentSizeInBytes()).thenReturn(40L);
+        // UniForm exports the blob end as fileSizeInBytes, even for a shared .bin file.
+        when(deleteFile.fileSizeInBytes()).thenReturn(141L);
+
+        Assertions.assertTrue(ContentFileUtil.isDV(deleteFile));
+        List<TScanRangeLocations> ranges = newScanRangeSource().toScanRanges(task);
+        TIcebergDeleteFile emitted = ranges.get(0).getScan_range().getHdfs_scan_range().getDelete_files().get(0);
+        Assertions.assertEquals(THdfsFileFormat.PUFFIN, emitted.getFile_format());
+        Assertions.assertEquals(path, emitted.getFull_path());
+        Assertions.assertEquals(101L, emitted.getContent_offset());
+        Assertions.assertEquals(40L, emitted.getContent_size_in_bytes());
+        Assertions.assertEquals(141L, emitted.getLength());
+    }
+
+    @Test
+    public void testDeletionVectorWithoutOffsetFailsClearly() {
+        FileScanTask task = mockDataFileTaskWithDV();
+        when(task.deletes().get(0).contentOffset()).thenReturn(null);
+
+        StarRocksConnectorException exception = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> newScanRangeSource().toScanRanges(task));
+        Assertions.assertTrue(exception.getMessage().contains("missing content_offset or content_size_in_bytes"));
+        Assertions.assertTrue(exception.getMessage().contains("/path/to/dv-file.puffin"));
+    }
+
+    @Test
+    public void testDeletionVectorWithoutSizeFailsClearly() {
+        FileScanTask task = mockDataFileTaskWithDV();
+        when(task.deletes().get(0).contentSizeInBytes()).thenReturn(null);
+
+        StarRocksConnectorException exception = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> newScanRangeSource().toScanRanges(task));
+        Assertions.assertTrue(exception.getMessage().contains("missing content_offset or content_size_in_bytes"));
+        Assertions.assertTrue(exception.getMessage().contains("/path/to/dv-file.puffin"));
+    }
+
+    @Test
+    public void testDeletionVectorFailsFastWhenDisabled() {
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().setEnableIcebergV3DeletionVector(false);
+        ctx.setThreadLocalInfo();
+        try {
+            FileScanTask taskWithDV = mockDataFileTaskWithDV();
+            IcebergConnectorScanRangeSource scanRangeSource = newScanRangeSource();
+
+            StarRocksConnectorException ex = Assertions.assertThrows(
+                    StarRocksConnectorException.class,
+                    () -> scanRangeSource.toScanRanges(taskWithDV));
+            boolean hasDvMessage = ex.getMessage().contains("Deletion Vectors are not supported") ||
+                    (ex.getCause() != null &&
+                            ex.getCause().getMessage().contains("Deletion Vectors are not supported"));
+            Assertions.assertTrue(hasDvMessage, "Expected DV error message, got: " + ex.getMessage());
+        } finally {
+            ConnectContext.remove();
+        }
     }
 
     @Test
@@ -176,14 +260,41 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
         Assertions.assertEquals(2048L, wrapper.contentSizeInBytes());
     }
 
+    @Test
+    public void testDeleteFileWrapperDistinguishesDVsSharingPuffinPath() {
+        // DVs sharing a Puffin path (same path, different contentOffset) must stay distinct.
+        DeleteFile dv1 = mock(DeleteFile.class);
+        when(dv1.path()).thenReturn("/path/to/deletes.puffin");
+        when(dv1.content()).thenReturn(FileContent.POSITION_DELETES);
+        when(dv1.format()).thenReturn(FileFormat.PUFFIN);
+        when(dv1.contentOffset()).thenReturn(4L);
+
+        DeleteFile dv2 = mock(DeleteFile.class);
+        when(dv2.path()).thenReturn("/path/to/deletes.puffin"); // same Puffin file
+        when(dv2.content()).thenReturn(FileContent.POSITION_DELETES);
+        when(dv2.format()).thenReturn(FileFormat.PUFFIN);
+        when(dv2.contentOffset()).thenReturn(40L); // different blob
+
+        DeleteFileWrapper w1 = DeleteFileWrapper.wrap(dv1);
+        DeleteFileWrapper w2 = DeleteFileWrapper.wrap(dv2);
+
+        Assertions.assertNotEquals(w1, w2, "DVs in the same Puffin file must be distinct");
+        Assertions.assertNotEquals(w1.hashCode(), w2.hashCode(),
+                "DVs sharing a Puffin path must hash differently");
+
+        java.util.Set<DeleteFileWrapper> set = new java.util.HashSet<>();
+        set.add(w1);
+        set.add(w2);
+        Assertions.assertEquals(2, set.size(), "both DVs must survive in a HashSet");
+    }
+
     // ========== 2. Extended Types ==========
 
     @Test
     public void testUnsupportedIcebergTypeReturnsUnknown() {
         // Unsupported V3 types should degrade to UNKNOWN_TYPE, not throw.
         // The query analyzer will reject queries on these columns at analysis time.
-        Assertions.assertTrue(fromIcebergType(Types.GeometryType.crs84()).isUnknown());
-        Assertions.assertTrue(fromIcebergType(Types.GeographyType.crs84()).isUnknown());
+        Assertions.assertTrue(fromIcebergType(Types.GeometryType.of("IGNF:ATI")).isUnknown());
         Assertions.assertTrue(fromIcebergType(Types.FixedType.ofLength(16)).isUnknown());
     }
 
@@ -202,13 +313,38 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
         Assertions.assertFalse(fromIcebergType(Types.UUIDType.get()).isUnknown());
         Assertions.assertFalse(fromIcebergType(Types.TimeType.get()).isUnknown());
         Assertions.assertTrue(fromIcebergType(Types.VariantType.get()).isVariantType());
+        Assertions.assertEquals(PrimitiveType.GEOGRAPHY,
+                fromIcebergType(Types.GeographyType.crs84()).getPrimitiveType());
+        Assertions.assertEquals(PrimitiveType.GEOMETRY,
+                fromIcebergType(Types.GeometryType.crs84()).getPrimitiveType());
+    }
+
+    @Test
+    public void testIcebergUnknownTypeReadsAsNull() {
+        // The v3 `unknown` type is always null and never stored, so it maps to NULL, and an enclosing
+        // struct/list/map stays readable instead of degrading to UNKNOWN_TYPE.
+        Assertions.assertTrue(fromIcebergType(Types.UnknownType.get()).isNull());
+
+        com.starrocks.type.Type struct = fromIcebergType(Types.StructType.of(
+                Types.NestedField.required(1, "a", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "u", Types.UnknownType.get())));
+        Assertions.assertTrue(struct.isStructType(), struct.toString());
+        Assertions.assertTrue(((com.starrocks.type.StructType) struct).getField("u").getType().isNull());
+
+        com.starrocks.type.Type list = fromIcebergType(
+                Types.ListType.ofOptional(3, Types.UnknownType.get()));
+        Assertions.assertTrue(list.isArrayType(), list.toString());
+
+        com.starrocks.type.Type map = fromIcebergType(
+                Types.MapType.ofOptional(4, 5, Types.StringType.get(), Types.UnknownType.get()));
+        Assertions.assertTrue(map.isMapType(), map.toString());
     }
 
     @Test
     public void testToFullSchemasDegradesToUnknownForUnsupportedType() {
         // Unsupported V3 types should degrade to UNKNOWN_TYPE, not throw,
         // so that queries not involving the column still work.
-        Types.NestedField field = Types.NestedField.optional(1, "geo_col", Types.GeographyType.crs84());
+        Types.NestedField field = Types.NestedField.optional(1, "geo_col", Types.GeometryType.of("IGNF:ATI"));
         Schema schema = new Schema(field);
 
         List<Column> columns = IcebergApiConverter.toFullSchemas(schema);
@@ -232,7 +368,7 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
     }
 
     @Test
-    public void testToPartitionFieldFailsOnUnsupportedTransform() {
+    public void testToPartitionFieldShowsUnsupportedTransform() {
         // Create a partition spec with a known transform, then test with unknown transform string
         // We use a mock PartitionField to simulate an unsupported V3 multi-arg transform
         org.apache.iceberg.PartitionField mockField = mock(org.apache.iceberg.PartitionField.class);
@@ -247,11 +383,8 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
                 Types.NestedField.required(1, "id", Types.IntegerType.get()));
         when(mockSpec.schema()).thenReturn(schema);
 
-        StarRocksConnectorException ex = Assertions.assertThrows(
-                StarRocksConnectorException.class,
-                () -> toPartitionField(mockSpec, mockField, false));
-        Assertions.assertTrue(ex.getMessage().contains("Unsupported partition transform"),
-                "Expected unsupported transform error, got: " + ex.getMessage());
+        // Shown as is, so SHOW CREATE TABLE and ALTER TABLE keep working on such a table.
+        Assertions.assertEquals("range[10, 20](`id`)", toPartitionField(mockSpec, mockField, false));
     }
 
     @Test
@@ -271,17 +404,26 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
         encryptionProps.put("encryption.key-id", "my-key");
         when(encryptedTable.properties()).thenReturn(encryptionProps);
         when(encryptedTable.name()).thenReturn("encrypted_table");
+        // The catalog hands back a plaintext manager: it declares encryption but will not apply it.
+        // Reading Parquet Modular Encryption is now supported, so the refusal is no longer "the table
+        // is encrypted" -- it is "this catalog will not honour the encryption the table declares", and
+        // no key could be recovered for such a table.
+        when(encryptedTable.encryption()).thenReturn(PlaintextEncryptionManager.instance());
 
         StarRocksConnectorException ex = Assertions.assertThrows(
                 StarRocksConnectorException.class,
                 () -> IcebergMetadata.checkUnsupportedEncryption(encryptedTable));
-        Assertions.assertTrue(ex.getMessage().contains("encryption is not supported"),
-                "Expected encryption error, got: " + ex.getMessage());
+        Assertions.assertTrue(ex.getMessage().contains("cannot read"),
+                "Expected an unsupported-catalog error, got: " + ex.getMessage());
     }
 
     @Test
-    public void testEncryptionKeysInMetadataFailsFast() {
-        // Test the TableMetadata.encryptionKeys() check path (lines 692-694)
+    public void testEncryptionKeysInMetadataAloneNoLongerRefuses() {
+        // Behaviour change, asserted rather than dropped. This used to refuse any table whose metadata
+        // carried encryption keys. It no longer does: the KEK list is the normal state of a Standard/PME
+        // encrypted table, which is now readable, and Iceberg keys "is this table encrypted" off the
+        // encryption.key-id property (EncryptionUtil.createEncryptionManager returns the plaintext
+        // manager when it is absent), not off the presence of that list.
         org.apache.iceberg.BaseTable baseTable = mock(org.apache.iceberg.BaseTable.class);
         Map<String, String> emptyProps = new HashMap<>();
         when(baseTable.properties()).thenReturn(emptyProps);
@@ -294,11 +436,8 @@ public class IcebergV3UnsupportedFeaturesTest extends TableTestBase {
         when(metadata.encryptionKeys()).thenReturn(
                 Lists.newArrayList(mock(org.apache.iceberg.encryption.EncryptedKey.class)));
 
-        StarRocksConnectorException ex = Assertions.assertThrows(
-                StarRocksConnectorException.class,
-                () -> IcebergMetadata.checkUnsupportedEncryption(baseTable));
-        Assertions.assertTrue(ex.getMessage().contains("encryption is not supported"),
-                "Expected encryption error, got: " + ex.getMessage());
+        // No encryption.key-id on this table, so nothing to refuse.
+        IcebergMetadata.checkUnsupportedEncryption(baseTable);
     }
 
     @Test

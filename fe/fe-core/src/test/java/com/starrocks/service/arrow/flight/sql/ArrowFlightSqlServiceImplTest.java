@@ -55,6 +55,7 @@ import org.apache.arrow.flight.SetSessionOptionsRequest;
 import org.apache.arrow.flight.SetSessionOptionsResult;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.flight.sql.FlightSqlProducer;
+import org.apache.arrow.flight.sql.FlightSqlUtils;
 import org.apache.arrow.flight.sql.impl.FlightSql;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ReadChannel;
@@ -610,6 +611,30 @@ public class ArrowFlightSqlServiceImplTest {
     }
 
     @Test
+    public void testCreatePreparedStatementFallsBackToPlaceholderSchemaOnAnalysisError() throws Exception {
+        String query = "SELECT missing_column";
+        FlightSql.ActionCreatePreparedStatementRequest request =
+                FlightSql.ActionCreatePreparedStatementRequest.newBuilder().setQuery(query).build();
+        ArrowFlightSqlConnectContext realContext = new ArrowFlightSqlConnectContext("token123");
+        when(sessionManager.validateAndGetConnectContext("token123")).thenReturn(realContext);
+        CapturingResultListener listener = new CapturingResultListener();
+
+        service.createPreparedStatement(request, mockCallContext, listener);
+
+        FlightSql.ActionCreatePreparedStatementResult result = awaitPreparedStatementResult(listener);
+        String handle = result.getPreparedStatementHandle().toStringUtf8();
+        assertTrue(!handle.isEmpty());
+        assertEquals(query, realContext.getPreparedStatement(handle));
+        Schema schema = deserializeSchema(result.getDatasetSchema());
+        assertEquals(1, schema.getFields().size());
+        assertEquals("result", schema.getFields().get(0).getName());
+        assertEquals(new org.apache.arrow.vector.types.pojo.ArrowType.Int(32, true),
+                schema.getFields().get(0).getType());
+        assertTrue(schema.getFields().get(0).isNullable());
+        assertTrue(deserializeSchema(result.getParameterSchema()).getFields().isEmpty());
+    }
+
+    @Test
     public void testBuildSchemaFromQueryRestoresPreviousConnectContext() throws Exception {
         ConnectContext previous = new ConnectContext();
         previous.setThreadLocalInfo();
@@ -1049,7 +1074,13 @@ public class ArrowFlightSqlServiceImplTest {
             testService.createPreparedStatement(createReq, callContext, listener);
             Thread.sleep(500);
 
-            verify(mockFeClient).doAction(any(org.apache.arrow.flight.Action.class), any());
+            // The forwarded action must carry the Flight SQL action-type string ("CreatePreparedStatement"),
+            // not the protobuf message name, otherwise the remote FE rejects it as "Unrecognized request".
+            ArgumentCaptor<org.apache.arrow.flight.Action> actionCaptor =
+                    ArgumentCaptor.forClass(org.apache.arrow.flight.Action.class);
+            verify(mockFeClient).doAction(actionCaptor.capture(), any());
+            assertEquals(FlightSqlUtils.FLIGHT_SQL_CREATE_PREPARED_STATEMENT.getType(),
+                    actionCaptor.getValue().getType());
             verify(listener).onNext(mockResult);
             verify(listener).onCompleted();
         }
@@ -1088,7 +1119,13 @@ public class ArrowFlightSqlServiceImplTest {
             testService.closePreparedStatement(closeReq, callContext, listener);
             Thread.sleep(500);
 
-            verify(mockFeClient).doAction(any(org.apache.arrow.flight.Action.class), any());
+            // The forwarded action must carry the Flight SQL action-type string ("ClosePreparedStatement"),
+            // not the protobuf message name, otherwise the remote FE rejects it as "Unrecognized request".
+            ArgumentCaptor<org.apache.arrow.flight.Action> actionCaptor =
+                    ArgumentCaptor.forClass(org.apache.arrow.flight.Action.class);
+            verify(mockFeClient).doAction(actionCaptor.capture(), any());
+            assertEquals(FlightSqlUtils.FLIGHT_SQL_CLOSE_PREPARED_STATEMENT.getType(),
+                    actionCaptor.getValue().getType());
             verify(listener).onCompleted();
         }
     }

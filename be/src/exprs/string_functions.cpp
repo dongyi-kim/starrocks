@@ -14,6 +14,7 @@
 
 #include "exprs/string_functions.h"
 
+#include "base/hs_platform.h"
 #include "base/utility/defer_op.h"
 #include "column/bytes.h"
 #include "function_context.h"
@@ -38,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "base/container/raw_container.h"
@@ -60,6 +62,7 @@
 #include "exprs/math_functions.h"
 #include "exprs/regexp_split.h"
 #include "exprs/unary_function.h"
+#include "gutil/strings/escaping.h"
 #include "gutil/strings/fastmem.h"
 #include "gutil/strings/strip.h"
 #include "gutil/strings/substitute.h"
@@ -924,14 +927,23 @@ static inline ColumnPtr repeat_const_not_null(const Columns& columns, const Bina
         dst_offsets.resize(num_rows + 1);
         return builder.build(ColumnHelper::is_all_const(columns));
     } else {
-        size_t reserved = static_cast<size_t>(times) * src_offsets.back();
-        if (reserved > get_olap_string_max_length() * num_rows) {
-            reserved = 0;
-            for (int i = 0; i < num_rows; ++i) {
-                size_t slice_sz = src_offsets[i + 1] - src_offsets[i];
-                if (slice_sz * times < get_olap_string_max_length()) {
-                    reserved += slice_sz * times;
-                }
+        // Size the single allocation below from what the rows actually produce. The estimate used
+        // to be `times * total_input_bytes`, corrected by a per-row recount only when it exceeded
+        // `max_length * num_rows` - but a row whose repeated length exceeds the string limit is
+        // turned into NULL by the loop below and contributes nothing, while the estimate still
+        // counts it. A skewed chunk - most rows tiny, a few long enough to be dropped - stays
+        // under that guard, so one long row can reserve gigabytes for a result of a few
+        // megabytes. That reservation is charged to the query's memory limit like any other
+        // allocation, so the query can fail on memory it was never going to use. Counting exactly
+        // is one pass over the offsets - O(rows) against the O(bytes) copy that follows - and it
+        // also keeps make_room() from widening the offsets to 64 bits for a size that never
+        // materializes.
+        const size_t max_length = get_olap_string_max_length();
+        size_t reserved = 0;
+        for (size_t i = 0; i < num_rows; ++i) {
+            const size_t repeated_size = (src_offsets[i + 1] - src_offsets[i]) * times;
+            if (repeated_size <= max_length) {
+                reserved += repeated_size;
             }
         }
         dst_offsets.make_room(num_rows + 1, reserved);
@@ -2802,7 +2814,11 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(url_decodeImpl, str) {
     return StringFunctions::url_decode_func(str.to_string());
 }
 
-static Status url_decode_slice(const char* value, size_t len, std::string* to) {
+enum class UrlDecodeResult { OK, INCOMPLETE_ENCODING, ILLEGAL_HEX };
+
+// Keep expected TRY failures free of exception and Status construction overhead.
+static UrlDecodeResult try_url_decode_slice(const char* value, size_t len, std::string* to,
+                                            size_t* error_pos = nullptr) {
     to->clear();
     to->reserve(len);
     for (size_t i = 0; i < len; i++) {
@@ -2812,35 +2828,37 @@ static Status url_decode_slice(const char* value, size_t len, std::string* to) {
             // slice is not NUL-terminated for column input (e.g. url_extract_parameter), so this
             // is an out-of-bounds read of adjacent memory whose result depends on neighbouring data.
             if (i + 2 >= len) {
-                return Status::RuntimeError("decode string contains an incomplete percent-encoding");
+                return UrlDecodeResult::INCOMPLETE_ENCODING;
             }
             char l = value[i + 1];
             char r = value[i + 2];
-            if ((l < 'A' || l > 'F') && (l < '0' || l > '9')) {
-                return Status::RuntimeError(
-                        strings::Substitute("decode string contains illegal hex chars: $0$1", l, r));
+            if (!ascii_isxdigit(l) || !ascii_isxdigit(r)) {
+                if (error_pos != nullptr) {
+                    *error_pos = i;
+                }
+                return UrlDecodeResult::ILLEGAL_HEX;
             }
-            if ((r < 'A' || r > 'F') && (r < '0' || r > '9')) {
-                return Status::RuntimeError(
-                        strings::Substitute("decode string contains illegal hex chars: $0$1", l, r));
-            }
-            // if l in 'A'..'F', then l-'A' > 0; otherwise l-'A' < 0; we arithmetic shift right 8 bit
-            // yields mask, so all bits of mask are 0 if l in 'A'..'F', all bits are 1 if l in '0'..'9'
-            auto mask = (l - 'A') >> 8;
-            // so mask is all zeros, we choose l - '0'; otherwise we choose l - 'A' + 10; the result is the
-            // just the value that '0..9','A'..'F' represent in hexadecimal.
-            auto ch = ((l - 'A' + 10) & (~mask)) + ((l - '0') & mask);
-            // use the same way get the value of r in hexadecimal
-            mask = (r - 'A') >> 8;
-            // finally, high*16 + low is the value the string represent.
-            ch = (ch << 4) + ((r - 'A' + 10) & (~mask)) + ((r - '0') & mask);
-            to->push_back(ch);
+            to->push_back(static_cast<char>((strings::hex_digit_to_int(l) << 4) | strings::hex_digit_to_int(r)));
             i = i + 2;
         } else {
             to->push_back(value[i]);
         }
     }
-    return Status::OK();
+    return UrlDecodeResult::OK;
+}
+
+static Status url_decode_slice(const char* value, size_t len, std::string* to) {
+    size_t error_pos = 0;
+    switch (try_url_decode_slice(value, len, to, &error_pos)) {
+    case UrlDecodeResult::OK:
+        return Status::OK();
+    case UrlDecodeResult::INCOMPLETE_ENCODING:
+        return Status::RuntimeError("decode string contains an incomplete percent-encoding");
+    case UrlDecodeResult::ILLEGAL_HEX:
+        return Status::RuntimeError(strings::Substitute("decode string contains illegal hex chars: $0$1",
+                                                        value[error_pos + 1], value[error_pos + 2]));
+    }
+    __builtin_unreachable();
 }
 
 std::string StringFunctions::url_decode_func(const std::string& value) {
@@ -2855,6 +2873,33 @@ std::string StringFunctions::url_decode_func(const std::string& value) {
 
 StatusOr<ColumnPtr> StringFunctions::url_decode(FunctionContext* context, const starrocks::Columns& columns) {
     return VectorizedStringStrictUnaryFunction<url_decodeImpl>::evaluate<TYPE_VARCHAR, TYPE_VARCHAR>(columns[0]);
+}
+
+StatusOr<ColumnPtr> StringFunctions::try_url_decode(FunctionContext* context, const Columns& columns) {
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
+    const size_t num_rows = columns[0]->size();
+    const bool is_const = columns[0]->is_constant();
+    const size_t size = is_const ? 1 : num_rows;
+    ColumnViewer<TYPE_VARCHAR> viewer(columns[0]);
+    ColumnBuilder<TYPE_VARCHAR> builder(size);
+    std::string decoded;
+    for (size_t row = 0; row < size; ++row) {
+        if (viewer.is_null(row)) {
+            builder.append_null();
+            continue;
+        }
+        const Slice value = viewer.value(row);
+        if (try_url_decode_slice(value.data, value.size, &decoded) == UrlDecodeResult::OK) {
+            builder.append(Slice(decoded));
+        } else {
+            builder.append_null();
+        }
+    }
+    auto result = builder.build(is_const);
+    if (is_const) {
+        result->resize(num_rows);
+    }
+    RETURN_COLUMN(std::move(result), "try_url_decode");
 }
 
 DEFINE_STRING_UNARY_FN_WITH_IMPL(sm3Impl, str) {
@@ -3025,8 +3070,14 @@ StatusOr<ColumnPtr> StringFunctions::strpos_instance(FunctionContext* context, c
                 from_index = pos + 1;
             }
 
-            int abs_instance = std::abs(instance_value);
-            if (abs_instance <= static_cast<int>(positions.size())) {
+            // Widened on purpose. instance_value is int32_t, so std::abs(INT32_MIN) is undefined and
+            // in practice yields INT32_MIN again -- still negative, because +2147483648 does not fit
+            // in an int32. The bounds check below then passes for a negative value, and
+            // positions.size() - abs_instance converts it to size_t, ADDING 2^31 instead of
+            // subtracting. With 4-byte elements that indexes 2^33 bytes past the vector, which is
+            // exactly the SIGSEGV @0x200000000 this was first reported as.
+            int64_t abs_instance = std::abs(static_cast<int64_t>(instance_value));
+            if (abs_instance <= static_cast<int64_t>(positions.size())) {
                 builder.append(positions[positions.size() - abs_instance] + 1);
             } else {
                 builder.append(0);
@@ -3054,12 +3105,13 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     auto& tail = state->tail;
     const auto tail_begin = (uint8_t*)tail.data();
     const auto tail_size = tail.size();
+    const size_t max_length = get_olap_string_max_length();
     size_t dst_off = 0;
     // first pass: compute offsets and nulls
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             dst_off += dst_slice_size;
             dst_offsets.set(i + 1, dst_off);
         } else {
@@ -3077,7 +3129,7 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             strings::memcpy_inlined(dst_begin + dst_off, s.data, s.size);
             dst_off += s.size;
             strings::memcpy_inlined(dst_begin + dst_off, tail_begin, tail_size);
@@ -3416,7 +3468,7 @@ int StringFunctions::index_of(const char* source, int source_count, const char* 
 Status StringFunctions::hs_compile_and_alloc_scratch(const std::string& pattern, StringFunctionsState* state,
                                                      FunctionContext* context, const Slice& slice) {
     if (hs_compile(pattern.c_str(), HS_FLAG_ALLOWEMPTY | HS_FLAG_DOTALL | HS_FLAG_UTF8 | HS_FLAG_SOM_LEFTMOST,
-                   HS_MODE_BLOCK, nullptr, &state->database, &state->compile_err) != HS_SUCCESS) {
+                   HS_MODE_BLOCK, hs_per_row_platform(), &state->database, &state->compile_err) != HS_SUCCESS) {
         std::stringstream error;
         error << "Invalid regex expression: " << slice << ": " << state->compile_err->message;
         context->set_error(error.str().c_str());
@@ -3435,8 +3487,20 @@ Status StringFunctions::hs_compile_and_alloc_scratch(const std::string& pattern,
     return Status::OK();
 }
 
+// Return the current worker thread's compiled RE2 for the (constant) pattern in `state`,
+// compiling it on first use per (FunctionContext, worker). Each worker matches on its own RE2
+// instance to avoid contention on RE2's internal DFA cache_mutex. Called once per chunk.
+static re2::RE2* get_thread_local_regex(FunctionContext* context, StringFunctionsState* state) {
+    auto* ts = context->get_or_create_thread_state<StringRe2ThreadState>([&]() {
+        auto s = std::make_unique<StringRe2ThreadState>();
+        s->re2 = std::make_unique<re2::RE2>(state->pattern, *state->options);
+        return s;
+    });
+    return ts->re2.get();
+}
+
 Status StringFunctions::regexp_extract_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
-    if (scope != FunctionContext::THREAD_LOCAL) {
+    if (scope != FunctionContext::FRAGMENT_LOCAL) {
         return Status::OK();
     }
 
@@ -3470,7 +3534,7 @@ Status StringFunctions::regexp_extract_prepare(FunctionContext* context, Functio
 }
 
 Status StringFunctions::regexp_replace_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
-    if (scope != FunctionContext::THREAD_LOCAL) {
+    if (scope != FunctionContext::FRAGMENT_LOCAL) {
         return Status::OK();
     }
 
@@ -3523,9 +3587,9 @@ Status StringFunctions::regexp_replace_prepare(FunctionContext* context, Functio
 }
 
 Status StringFunctions::regexp_close(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
-    if (scope == FunctionContext::THREAD_LOCAL) {
+    if (scope == FunctionContext::FRAGMENT_LOCAL) {
         auto* state =
-                reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::THREAD_LOCAL));
+                reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
         delete state;
     }
     return Status::OK();
@@ -3622,10 +3686,10 @@ static ColumnPtr regexp_extract_const(re2::RE2* const_re, const Columns& columns
 
 StatusOr<ColumnPtr> StringFunctions::regexp_extract(FunctionContext* context, const Columns& columns) {
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
-    auto state = reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::THREAD_LOCAL));
+    auto state = reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
 
     if (state->const_pattern) {
-        re2::RE2* const_re = state->get_or_prepare_regex();
+        re2::RE2* const_re = get_thread_local_regex(context, state);
         return regexp_extract_const(const_re, columns);
     }
 
@@ -3835,10 +3899,10 @@ static ColumnPtr regexp_extract_all_const(re2::RE2* const_re, const Columns& col
 
 StatusOr<ColumnPtr> StringFunctions::regexp_extract_all(FunctionContext* context, const Columns& columns) {
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
-    auto state = reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::THREAD_LOCAL));
+    auto state = reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
 
     if (state->const_pattern) {
-        re2::RE2* const_re = state->get_or_prepare_regex();
+        re2::RE2* const_re = get_thread_local_regex(context, state);
         if (columns[2]->is_constant()) {
             return regexp_extract_all_const(const_re, columns);
         } else {
@@ -4179,7 +4243,7 @@ StatusOr<ColumnPtr> StringFunctions::regexp_replace_use_hyperscan(StringFunction
 }
 
 StatusOr<ColumnPtr> StringFunctions::regexp_replace(FunctionContext* context, const Columns& columns) {
-    auto state = reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::THREAD_LOCAL));
+    auto state = reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
 
     if (state->const_pattern) {
         if (state->use_hyperscan) {
@@ -4189,7 +4253,7 @@ StatusOr<ColumnPtr> StringFunctions::regexp_replace(FunctionContext* context, co
                 return regexp_replace_use_hyperscan(state, columns);
             }
         } else {
-            re2::RE2* const_re = state->get_or_prepare_regex();
+            re2::RE2* const_re = get_thread_local_regex(context, state);
             if (state->opt_const_rpl.has_value()) {
                 if (state->global_mode) {
                     return regexp_replace_const_pattern_and_rpl<true>(const_re, columns, state->opt_const_rpl.value());
@@ -4387,11 +4451,11 @@ static StatusOr<ColumnPtr> regexp_split_general(FunctionContext* context, re2::R
 
 StatusOr<ColumnPtr> StringFunctions::regexp_split(FunctionContext* context, const Columns& columns) {
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
-    auto state = reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::THREAD_LOCAL));
+    auto state = reinterpret_cast<StringFunctionsState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
     if (state->const_pattern) {
         re2::RE2* const_re = nullptr;
         if (!state->pattern.empty()) {
-            const_re = state->regex.get();
+            const_re = get_thread_local_regex(context, state);
         }
         if (columns.size() > 2) {
             if (columns[2]->is_constant()) {
@@ -4556,7 +4620,7 @@ StatusOr<ColumnPtr> StringFunctions::regexp_count(FunctionContext* context, cons
 
     if (state != nullptr && state->const_pattern && state->regex != nullptr) {
         // Const col
-        return regexp_count_const_pattern(state->get_or_prepare_regex(), columns);
+        return regexp_count_const_pattern(get_thread_local_regex(context, state), columns);
     } else {
         // Multi
         re2::RE2::Options options;
@@ -4758,7 +4822,7 @@ StatusOr<ColumnPtr> StringFunctions::regexp_position(FunctionContext* context, c
 
     if (state && state->const_pattern && state->regex) {
         // Const col
-        return regexp_position_const_pattern(state->get_or_prepare_regex(), columns);
+        return regexp_position_const_pattern(get_thread_local_regex(context, state), columns);
     } else {
         re2::RE2::Options options;
         options.set_log_errors(false);
@@ -4826,14 +4890,24 @@ Status StringFunctions::replace_close(FunctionContext* context, FunctionContext:
     return Status::OK();
 }
 
-static void replace_all(std::string& str, const std::string& ptn, const std::string& rpl) {
-    if (ptn.empty()) {
-        return;
+// Appends `str` to `dst`, replacing every occurrence of `ptn` with `rpl`. `first` is the
+// offset of the first occurrence, which the caller has already located.
+//
+// The scan runs left to right over the source and never looks back into what it has
+// emitted, which matches the semantics of an in-place replace loop that skips over each
+// text it just inserted. Building the result instead of editing it in place keeps the
+// cost linear in the input length: an in-place std::string::replace has to shift the
+// whole unmatched tail on every match whenever `rpl` and `ptn` differ in length, so a
+// string with many matches used to cost O(length * matches).
+static void append_replaced(std::string* dst, std::string_view str, size_t first, std::string_view ptn,
+                            std::string_view rpl) {
+    size_t pos = 0;
+    for (size_t found = first; found != std::string_view::npos; found = str.find(ptn, pos)) {
+        dst->append(str, pos, found - pos);
+        dst->append(rpl);
+        pos = found + ptn.size();
     }
-
-    for (auto found = str.find(ptn); found != std::string::npos; found = str.find(ptn, found + rpl.length())) {
-        str.replace(found, ptn.length(), rpl);
-    }
+    dst->append(str, pos, str.size() - pos);
 }
 
 StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Columns& columns) {
@@ -4859,6 +4933,8 @@ StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Col
     const auto rpl_viewer = ColumnViewer<TYPE_VARCHAR>(columns[2]);
 
     ColumnBuilder<TYPE_VARCHAR> result(num_rows);
+    // Reused across rows so that rows containing a match do not each allocate a buffer.
+    std::string buffer;
     for (int row = 0; row < num_rows; ++row) {
         if (str_viewer.is_null(row) || (!state->const_pattern && ptn_viewer.is_null(row)) ||
             (!state->const_repl && rpl_viewer.is_null(row))) {
@@ -4867,15 +4943,21 @@ StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Col
         }
 
         const auto str_slice = str_viewer.value(row);
-        if (str_slice.empty()) {
+        const auto ptn_slice = state->const_pattern ? Slice(state->pattern) : ptn_viewer.value(row);
+        const std::string_view str(str_slice.data, str_slice.size);
+        const std::string_view ptn(ptn_slice.data, ptn_slice.size);
+
+        // An empty pattern matches nothing, mirroring the constant-pattern short circuit above.
+        const size_t first = ptn.empty() ? std::string_view::npos : str.find(ptn);
+        if (first == std::string_view::npos) {
             result.append(str_slice);
             continue;
         }
 
-        std::string str = str_slice.to_string();
-        replace_all(str, state->const_pattern ? state->pattern : ptn_viewer.value(row).to_string(),
-                    state->const_repl ? state->repl : rpl_viewer.value(row).to_string());
-        result.append(Slice(str.data(), str.size()));
+        const auto rpl_slice = state->const_repl ? Slice(state->repl) : rpl_viewer.value(row);
+        buffer.clear();
+        append_replaced(&buffer, str, first, ptn, std::string_view(rpl_slice.data, rpl_slice.size));
+        result.append(Slice(buffer.data(), buffer.size()));
     }
 
     return result.build(ColumnHelper::is_all_const(columns));
